@@ -4756,7 +4756,8 @@ function renderArVendorTable() {
               ${v.payType === 'card' ? '<span class="ar-pay-tag card">카드</span>' : v.payType === 'other' ? '<span class="ar-pay-tag other">기타</span>' : !v.payType ? '<span class="ar-pay-tag none">미정</span>' : ''}
               <span style="text-decoration:underline dotted;">${esc(v.name)}</span>
               ${v.splitNonFuel ? '<span class="ar-pay-tag other" title="유외상품은 아래 · 유외상품 줄에서 따로 관리">유류분</span>' : ''}
-              ${v.deliveryOf ? '<span class="ar-pay-tag other" title="BOS 출고형태 배달 거래 — 배달분은 통장으로 따로 입금">배달분</span>' : v.nonFuelOf ? '<span class="ar-pay-tag other" title="몇 달치 모아 한 번에 결제">모아 결제</span>' : ''}${v.splitDelivery ? '<span class="ar-pay-tag other" title="배달분은 아래 · 배달 줄에서 따로 관리">주유분</span>' : ''}
+              ${v.subsidySplit ? '<span class="ar-pay-tag other" title="유외상품(+유가보조 아닌 유류) — 세금계산서 발행 후 통장 입금. 주유분은 아래 · 주유분(유가보조) 줄">유외상품</span>' : ''}
+              ${v.subsidyOf ? '<span class="ar-pay-tag other" title="버스 유가보조 카드 주유분 — 유가보조금 통합관리시스템 정산(transcompSetlExcel 자료 올리기)으로만 받음">유가보조 정산</span>' : v.deliveryOf ? '<span class="ar-pay-tag other" title="BOS 출고형태 배달 거래 — 배달분은 통장으로 따로 입금">배달분</span>' : v.nonFuelOf ? '<span class="ar-pay-tag other" title="몇 달치 모아 한 번에 결제">모아 결제</span>' : ''}${v.splitDelivery ? '<span class="ar-pay-tag other" title="배달분은 아래 · 배달 줄에서 따로 관리">주유분</span>' : ''}
               ${v.balanceMode ? '<span class="ar-pay-tag other" title="몇 월치가 아니라 아무 금액이나 수시로 결제 — 이월 잔액부터 오래된 달 순으로 갚은 것으로 계산">잔액 관리</span>' : ''}
               ${v.cutoffDay ? `<span class="ar-pay-tag other" title="거래 기간 ${v.cutoffDay + 1}일~다음달 ${v.cutoffDay}일${v.payDay ? ', 다음달 ' + v.payDay + '일 입금' : ''}">${v.cutoffDay}일 마감</span>` : ''}
               ${v.profileConfirmed ? '<span class="ar-confirmed" title="업체별 점검에서 확정">✓</span>' : ''}
@@ -4848,6 +4849,7 @@ function renderArVendorDetail() {
     card: '<span class="badge" style="font-size:10px;background:#fce7f3;color:#9d174d;">카드</span>',
     bos: '<span class="badge" style="font-size:10px;background:#eef2ff;color:#4338ca;">BOS등록</span>',
     extra: '<span class="badge" style="font-size:10px;background:#ecfdf5;color:#047857;">직접 기록</span>',
+    subsidy: '<span class="badge" style="font-size:10px;background:#fef3c7;color:#92400e;">유가보조 정산</span>',
   };
   const otherVendorOptions = arState.vendors
     .filter(x => x.name !== v.name)
@@ -4856,7 +4858,7 @@ function renderArVendorDetail() {
 
   const allocRows = v.allocations.length
     ? v.allocations.map(a => {
-        const splitBtn = (a.source === 'card' || a.source === 'bos' || a.source === 'extra') ? ''   // 카드결제·BOS 등록은 통장 입금이 아니라 분할 대상 아님 (카드 매칭 창에서 취소)
+        const splitBtn = (a.source === 'card' || a.source === 'bos' || a.source === 'extra' || a.source === 'subsidy') ? ''   // 카드결제·BOS 등록은 통장 입금이 아니라 분할 대상 아님 (카드 매칭 창에서 취소)
           : !a.isSplit
           ? `<button style="font-size:10px;padding:1px 5px;margin-left:4px;" onclick="toggleArSplitForm('${a.depositId}')">➕분할</button>`
           : `<button style="font-size:10px;padding:1px 5px;margin-left:4px;color:#dc2626;"
@@ -4965,7 +4967,7 @@ async function saveArDiscount(vendorName) {
 
 // ── 월별 입금 내역 모달 (표의 입금 칸 클릭) ────────────────────
 // 그 업체의 그 달 매출에 충당된 입금(통장·카드·분할)을 입금일·입금자명과 함께 표시
-const AR_SOURCE_TEXT = { manual: '수동 지정', note: '비고 월표기', estimate: '금액 추정', card: '현장 카드결제', bos: 'BOS 입금등록', extra: '직접 기록 (개인통장 등)' };
+const AR_SOURCE_TEXT = { subsidy: '버스 유가보조 정산 (transcomp)', manual: '수동 지정', note: '비고 월표기', estimate: '금액 추정', card: '현장 카드결제', bos: 'BOS 입금등록', extra: '직접 기록 (개인통장 등)' };
 
 function showArDepositModal(vendorName, month) {
   const v = arState.vendors.find(x => x.name === vendorName);
@@ -5947,7 +5949,7 @@ function openSettings() {
 // 미수 — 업체별 점검 (결제방식·입금자명·입금 시기·할인 확인 → 월별 대조 → 확정)
 // /api/ar/vendor-review, /api/ar/profile, /api/ar/assign, /api/ar/confirm-vendor
 // ══════════════════════════════════════════════════════════════
-const AR_BASIS_LABEL = { manual: '사람 확정', note: '비고', auto: '자동', review: '확인 필요', card: '카드', bos: 'BOS 등록', extra: '직접 기록' };
+const AR_BASIS_LABEL = { subsidy: '유가보조 정산', manual: '사람 확정', note: '비고', auto: '자동', review: '확인 필요', card: '카드', bos: 'BOS 등록', extra: '직접 기록' };
 const arReview = { name: null, data: null, search: '' };
 
 function setArPayFilter(k) {
@@ -6006,7 +6008,7 @@ async function loadArReview(name) {
 function arDepLine(d, vendor) {
   const isSplitPart = d.matchedVendor !== vendor;
   const amt = isSplitPart ? (d.splits || []).filter(s => s.vendorName === vendor).reduce((s, x) => s + x.amount, 0) : d.amount;
-  const basis = d.isBos ? 'bos' : d.isCard ? 'card' : d.isExtra ? 'extra' : d.matchBasis;
+  const basis = d.isSubsidy ? 'subsidy' : d.isBos ? 'bos' : d.isCard ? 'card' : d.isExtra ? 'extra' : d.matchBasis;
   return `<span class="ar-dep">
     <span class="ar-basis ${basis || ''}">${AR_BASIS_LABEL[basis] || basis || ''}</span>
     ${esc(d.date.slice(5))} ${esc(d.payer)} <b>${amt.toLocaleString()}</b>${isSplitPart ? ` <span class="muted">(${esc(d.matchedVendor)} 입금 중)</span>` : ''}

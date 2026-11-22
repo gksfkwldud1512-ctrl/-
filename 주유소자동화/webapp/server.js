@@ -186,7 +186,8 @@ const AR_DISCOUNT_FILE      = path.join(DATA_DIR, 'ar_discount_vendors.json');
 // 미수 배분에 쓰는 입금 목록 = 통장 입금(ar_deposits) + 사람이 매칭한 현장 카드결제
 // 카드결제는 대상 월이 확정된 수동 입금으로 취급 (근거 "card")
 function loadArDepositsWithCards() {
-  const cards = readJSON(AR_CARD_PAYMENTS_FILE, []).map(c => ({
+  // 유가보조 업체의 카드결제 기록 중 정산 파일과 같은 날·같은 금액은 정산 입금으로 셈 (이중 계산 방지)
+  const cards = readJSON(AR_CARD_PAYMENTS_FILE, []).filter(c => !isArSubsidyDuplicate(c.vendorName, c.date, c.amount)).map(c => ({
     id: `card_${c.id}`, date: c.date, month: c.date.slice(0, 7), amount: c.amount,
     payer: `카드 ${c.cardCompany || ''} ${c.cardNo || ''}`.trim(),
     note: `현장 카드결제 (승인 ${c.approvalNo})`,
@@ -202,8 +203,9 @@ function loadArDepositsWithCards() {
     extraMonths: x.assign.some(a => !a.amount) ? x.assign.map(a => a.month) : null,
   }));
   // 통장 입금은 비고·사람 확정·학습 프로필로 업체·월을 정한 뒤 사용 (resolveArDeposits)
-  const base = routeDeliveryDeposits(resolveArDeposits(readJSON(AR_DEPOSITS_FILE, [])),
-    require('./lib/arLedger').buildArMatrix(DATA_DIR), loadArProfiles()).concat(cards, extras);
+  const arMatrix = require('./lib/arLedger').buildArMatrix(DATA_DIR);
+  const base = routeUmbrellaDeposits(routeDeliveryDeposits(resolveArDeposits(readJSON(AR_DEPOSITS_FILE, [])),
+    arMatrix, loadArProfiles()), arMatrix).concat(cards, extras, arSubsidyDeposits());
   return base.concat(bosReceiptDeposits(base));
 }
 
@@ -222,6 +224,8 @@ function bosReceiptDeposits(baseDeposits) {
   const profiles = loadArProfiles();
   const groups = new Map();
   for (const r of receipts) {
+    // 유가보조 업체의 유가보조·버스 화물복지 결제 등록은 정산 파일(주유분 줄)과 같은 돈
+    if (isArSubsidyDuplicate(r.vendor, r.date, r.amount, r.note || '') && /유가보조|화물복지|버스/.test(r.note || '')) continue;
     const pt = profiles[r.vendor]?.payType;
     const nonCash = r.kind !== '현금' || /카드|화물복지|유가보조/.test(r.note);
     if ((pt === 'bank' || !pt) && !nonCash) continue;
@@ -406,7 +410,9 @@ function arMatchContext(arMatrix) {
   const { buildVendorAliasIndex, matchPayerToVendor } = require('./lib/arLedger');
   // "업체 · 배달" 줄은 입금자명 매칭 대상에서 뺌 (본 업체와 이름이 같아 업체를 하나로 못 정하게 됨) — 배달분은 routeDeliveryDeposits가 나눔
   const { DELIVERY_SUFFIX } = require('./lib/arLedger');
-  const aliasIndex = buildVendorAliasIndex([...arMatrix.byVendor.keys()].filter(k => !k.endsWith(DELIVERY_SUFFIX)), readJSON(CUSTOMERS_FILE, []), readJSON(AR_ALIASES_FILE, {}));
+  // "업체 · 주유분(유가보조)" 줄도 뺌 — 통장 입금은 안 들어오고 정산 파일로만 받음
+  const { SUBSIDY_SUFFIX } = require('./lib/arLedger');
+  const aliasIndex = buildVendorAliasIndex([...arMatrix.byVendor.keys()].filter(k => !k.endsWith(DELIVERY_SUFFIX) && !k.endsWith(SUBSIDY_SUFFIX)),readJSON(CUSTOMERS_FILE, []), readJSON(AR_ALIASES_FILE, {}));
   return { aliasIndex, matchPayer: matchPayerToVendor, isIgnored: arIgnoreMatcher() };
 }
 
@@ -452,6 +458,12 @@ function loadArProfiles() {
     if (!p?.splitDelivery) continue;
     const k = n + DELIVERY_SUFFIX;
     all[k] = { payers: [], lagMonths: p.lagMonths || null, discount: null, payGroup: null, noteKeywords: [], memo: '', ...all[k], payType: p.payType, nonFuelOf: n, deliveryOf: n };
+  }
+  // 유가보조 업체 "업체 · 주유분(유가보조)" 줄: 다음 달 중순 정산 → 입금 기한 1개월
+  const { SUBSIDY_SUFFIX } = require('./lib/arLedger');
+  for (const n of [...AR_SUBSIDY_VENDORS, ...Object.keys(AR_SUBSIDY_UMBRELLA)]) {
+    const k = n + SUBSIDY_SUFFIX;
+    all[k] = { payers: [], discount: null, payGroup: null, noteKeywords: [], memo: '', ...all[k], payType: 'other', lagMonths: [1, 1], nonFuelOf: n, subsidyOf: n };
   }
   return all;
 }
@@ -853,6 +865,179 @@ async function ingestSubsidySettlement(file) {
   const others = [...new Set(rows.filter(r => !bizMap[r.bizNo]).map(r => r.company))];
   return { count: rows.length, added, range, results, others,
            lines: results.map(x => describeMatch(x.name, x.r)) };
+}
+
+// ── 미수: 유가보조 업체 주유분 / 유외상품 분리 (사용자 지정 2026-11-22) ─────────────
+// 하나 3곳·한누리 2곳은 BOS엔 전부 외상이지만 실제 결제는 두 갈래:
+//   주유분(버스 유가보조 카드)  → 버스 유가보조금 통합관리시스템이 다음 달 중순 정산 (transcompSetlExcel)
+//   유외상품 + 유가보조 아닌 유류 → 전자세금계산서 발행 후 통장(수시입출금) 입금
+// 미수 표: "업체"(통장으로 받는 몫) + "업체 · 주유분(유가보조)"(정산으로 받는 몫) 두 줄
+//   주유분 = 정산 확인된 달은 정산에 들어간 외상 거래, 정산 전·불일치 달은 승인번호 있는 외상 유류,
+//            승인번호 칸이 없던 달(7·8월)은 min(정산 합계, 외상 유류)
+//   분리는 그 업체 정산이 처음 나온 이용월부터 (그 전 달은 통장으로 전부 받음)
+//   정산 금액은 BOS "신용카드"로 입력된 유가보조 결제(외상 아님)도 포함 → 그 몫(카드 VAN 금액)을 빼고 주유분 줄에 넣음
+const AR_SUBSIDY_VENDORS = new Set([...SUBSIDY_CARD_VENDORS, '한누리관광(주)']);
+// BOS가 8월 전엔 세 업체를 한 이름으로 기록 → 그 달에 따로 된 이름이 없으면 세 업체 정산을 이 이름으로
+const AR_SUBSIDY_UMBRELLA = {
+  '(주)하나항공여행사': ['(주)하나항공여행사(음성지점)', '(주)하나항공여행사(청주본사)', '하나관광여행사'],
+};
+function arSubsidyBizMap() {
+  const map = subsidyBizNoMap();
+  for (const c of readJSON(CUSTOMERS_FILE, [])) {
+    const b = String(c.bizNo || '').replace(/\D/g, '');
+    if (b.length === 10 && AR_SUBSIDY_VENDORS.has(c.name)) map[b] = c.name;
+  }
+  return map;
+}
+function isArSubsidyVendor(name) { return AR_SUBSIDY_VENDORS.has(name) || !!AR_SUBSIDY_UMBRELLA[name]; }
+
+// 업체 → 그 업체 몫 정산 행 [{...row, usageYm, member}]
+function arSubsidyRowsByVendor() {
+  const { usageMonthOf } = require('./lib/subsidyMatcher');
+  const bizMap = arSubsidyBizMap();
+  const out = {};
+  const hasEntry = new Map();
+  const entryIn = (name, ym) => {
+    const k = `${name}|${ym}`;
+    if (!hasEntry.has(k)) { const [y, m] = ym.split('-'); hasEntry.set(k, getVendors(y, m).some(v => v.name === name && v.totalCredit > 0)); }
+    return hasEntry.get(k);
+  };
+  for (const r of readJSON(SUBSIDY_SETTLE_FILE, [])) {
+    const member = bizMap[r.bizNo];
+    if (!member) continue;
+    const usageYm = usageMonthOf(r);
+    let name = member;
+    if (!entryIn(member, usageYm)) {
+      const umb = Object.entries(AR_SUBSIDY_UMBRELLA).find(([u, ms]) => ms.includes(member) && entryIn(u, usageYm));
+      if (umb) name = umb[0];
+    }
+    (out[name] = out[name] || []).push({ ...r, usageYm, member });
+  }
+  return out;
+}
+
+// 업체 × 이용월 주유분 계산 → { charge(주유분 외상), credit(정산으로 받은 돈), rows, basis, txs }
+const _arSubsidyCache = new Map();
+function arSubsidyMonth(v, ym) {
+  if (!v || !isArSubsidyVendor(v.name)) return null;
+  const mt = f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } };
+  const [y, m] = ym.split('-');
+  const stamp = `${mt(SUBSIDY_SETTLE_FILE)}|${mt(SUBSIDY_BIZNO_FILE)}|${mt(vendorFile(y, m))}|${mt(CUSTOMERS_FILE)}|${mt(DAILY_DIR)}`;
+  const key = `${v.name}|${ym}`;
+  const hit = _arSubsidyCache.get(key);
+  if (hit && hit.stamp === stamp) return hit.result;
+  const result = computeArSubsidyMonth(v, ym);
+  _arSubsidyCache.set(key, { stamp, result });
+  return result;
+}
+function computeArSubsidyMonth(v, ym) {
+  const { txKey } = require('./lib/subsidyMatcher');
+  const allRows = arSubsidyRowsByVendor()[v.name] || [];
+  if (!allRows.length) return null;
+  const from = allRows.map(r => r.usageYm).sort()[0];
+  if (ym < from) return null;
+  const rows = allRows.filter(r => r.usageYm === ym);
+  const txs = v.txs || [];
+  const isFuel = t => STATEMENT_FUELS.has(t.product);
+  const ratio = (() => { const s = txs.reduce((a, t) => a + (t.amount || 0), 0); return s > 0 ? (v.totalCredit || 0) / s : 0; })();
+  const normD = d => String(d || '').replace(/\//g, '-');
+  const hasApproval = txs.some(t => 'approvalNo' in t);
+  const cardByAppr = cardByApprovalFor(ym);
+  const vanAmount = t => Number(cardByAppr.get(String(t.approvalNo))?.amount) || Number(t.amount) || 0;
+  let subTxs = [], cardPart = [], basis;
+  if (hasApproval) {
+    const r = SUBSIDY_CARD_VENDORS.has(v.name) ? subsidyMonthMatch(v.name, ym) : null;
+    if (r?.status === 'matched') {
+      subTxs = txs.filter(t => r.keySet.has(txKey(t)));
+      cardPart = (v.cardTxs || []).filter(t => r.keySet.has(txKey(t)));
+      basis = 'matched';
+    } else {
+      subTxs = txs.filter(t => isFuel(t) && t.approvalNo);
+      cardPart = (v.cardTxs || []).filter(t => isFuel(t) && t.approvalNo);
+      basis = r?.status === 'mismatch' ? 'mismatch' : 'approval';
+    }
+  } else {
+    // 승인번호 칸이 없던 달: 건별 정산 행은 같은 날·같은 금액 외상 유류, 합계 행은 금액만큼 유류를 주유분으로
+    const used = new Set();
+    for (const r of rows.filter(x => x.count <= 1)) {
+      const t = txs.find(x => !used.has(x) && isFuel(x) && normD(x.date) === r.payDate && Number(x.amount) === r.amount);
+      if (t) { used.add(t); subTxs.push(t); }
+    }
+    const agg = rows.filter(x => x.count > 1).reduce((s, x) => s + x.amount, 0);
+    const fuelLeft = txs.filter(t => isFuel(t) && !used.has(t)).reduce((s, t) => s + (t.amount || 0), 0);
+    basis = 'amount';
+    const charge = Math.round((subTxs.reduce((s, t) => s + t.amount, 0) + Math.min(agg, fuelLeft)) * ratio);
+    const credit = subTxs.reduce((s, t) => s + t.amount, 0) + agg;
+    return { ym, from, charge, credit, rows, basis, subTxs: subTxs.map(txKey), cardPart: [], cardPartAmount: 0 };
+  }
+  const charge = Math.round(subTxs.reduce((s, t) => s + (t.amount || 0), 0) * ratio);
+  const cardPartAmount = cardPart.reduce((s, t) => s + vanAmount(t), 0);
+  // 정산 행 중 이 업체 거래와 맞는 것만 (건별 정산 행은 외상 거래와 같은 날·같은 금액일 때만)
+  const credit = rows.reduce((s, r) => {
+    if (r.count > 1) return s + r.amount;
+    const ok = subTxs.concat(cardPart).some(t => normD(t.date) === r.payDate && (Number(t.amount) === r.amount || vanAmount(t) === r.amount));
+    return ok ? s + r.amount : s;
+  }, 0) - (rows.length ? cardPartAmount : 0);
+  return { ym, from, charge, credit: rows.length ? credit : 0, rows, basis,
+           subTxs: subTxs.map(txKey), cardPart: cardPart.map(txKey), cardPartAmount };
+}
+
+// arLedger.buildArMatrix가 업체·월마다 물어봄 → 주유분 금액 (없으면 null = 나누지 않음)
+require('./lib/arLedger').setSubsidySplit((v, ym) => {
+  const r = arSubsidyMonth(v, ym);
+  return r && r.charge > 0 ? r.charge : null;
+});
+
+// 정산 → 주유분 줄 입금 (업체 × 이용월 1건, 근거 "유가보조 정산")
+function arSubsidyDeposits() {
+  const { SUBSIDY_SUFFIX } = require('./lib/arLedger');
+  const out = [];
+  const won = n => Number(n || 0).toLocaleString();
+  for (const [name, rows] of Object.entries(arSubsidyRowsByVendor())) {
+    for (const ym of [...new Set(rows.map(r => r.usageYm))].sort()) {
+      const [y, m] = ym.split('-');
+      const v = getVendors(y, m).find(x => x.name === name);
+      const r = arSubsidyMonth(v, ym);
+      if (!r || !(r.credit > 0) || !(r.charge > 0)) continue;
+      const mine = rows.filter(x => x.usageYm === ym);
+      const date = mine.map(x => x.payDate).sort().pop();
+      out.push({
+        id: `subsidy_${name}|${ym}`, date, month: date.slice(0, 7), amount: r.credit,
+        payer: '버스 유가보조 정산',
+        note: `유가보조 정산 ${mine.map(x => `${x.payDate.slice(5)} ${x.member !== name ? x.member + ' ' : ''}${x.count}건 ${won(x.liters)}L ${won(x.amount)}`).join(' / ')}`
+          + (r.cardPartAmount ? ` − BOS 신용카드 입력분 ${won(r.cardPartAmount)}` : ''),
+        matchedVendor: name + SUBSIDY_SUFFIX, manual: true, isCard: true, isSubsidy: true, splits: [],
+        monthAssign: [{ month: ym, amount: r.credit }],
+      });
+    }
+  }
+  return out;
+}
+
+// BOS가 한 이름으로 기록한 달(7월 "(주)하나항공여행사")에 음성지점·청주본사·하나관광 이름으로 들어온 통장 입금
+//   → 그 달 그 업체 외상이 없고 묶음 이름 외상이 있으면 묶음 이름으로 (비고 "7월 하나관광" 등)
+function routeUmbrellaDeposits(deposits, arMatrix) {
+  const { extractMonthHint } = require('./lib/arNoteParser');
+  const has = (v, ym) => (arMatrix.byVendor.get(v) || []).some(m => m.month === ym && m.charge > 0);
+  return deposits.map(d => {
+    const umb = Object.entries(AR_SUBSIDY_UMBRELLA).find(([, ms]) => ms.includes(d.matchedVendor))?.[0];
+    if (!umb || (d.splits || []).length) return d;
+    const months = d.monthAssign?.length ? d.monthAssign.map(m => m.month) : [extractMonthHint(d.note, d.date)].filter(Boolean);
+    if (!months.length || !months.every(ym => !has(d.matchedVendor, ym) && has(umb, ym))) return d;
+    return { ...d, matchedVendor: umb, needsReview: false,
+             monthAssign: d.monthAssign?.length ? d.monthAssign : [{ month: months[0], amount: d.amount }],
+             note: `${d.note || ''} (BOS가 이 달은 ${umb} 한 이름으로 기록)`.trim() };
+  });
+}
+
+// 카드(VAN) 자료에 찍힌 유가보조 정산 결제(한누리투어 국민 9436 등)·BOS 유가보조 등록은 정산 파일과 같은 돈 → 미수에서 뺌
+function isArSubsidyDuplicate(vendorName, date, amount, note) {
+  const { SUBSIDY_SUFFIX } = require('./lib/arLedger');
+  const base = String(vendorName || '').replace(SUBSIDY_SUFFIX, '');
+  if (!isArSubsidyVendor(base) && !Object.values(AR_SUBSIDY_UMBRELLA).flat().includes(base)) return false;
+  if (note != null && /유가보조|화물복지|버스/.test(note)) return true;
+  const rows = readJSON(SUBSIDY_SETTLE_FILE, []);
+  return rows.some(r => r.payDate === date && Math.abs(r.amount - amount) <= 100);
 }
 
 // ── 카드 결제분도 거래명세서에 넣는 업체 ──────────────────────
@@ -2830,6 +3015,8 @@ app.get('/api/ar/summary', (req, res) => {
         splitNonFuel: !!profile?.splitNonFuel,   // 이 줄은 유류분만 (매달 카드결제), 유외상품은 아래 별도 줄
         nonFuelOf: profile?.nonFuelOf || null,   // "업체 · 유외상품"·"업체 · 배달" 줄 — 본 업체 줄 바로 아래
         deliveryOf: profile?.deliveryOf || null, splitDelivery: !!profile?.splitDelivery,
+        subsidyOf: profile?.subsidyOf || null,   // "업체 · 주유분(유가보조)" 줄 — 유가보조 정산(transcomp)으로만 받음
+        subsidySplit: !!arMatrix.byVendor.has(name + require('./lib/arLedger').SUBSIDY_SUFFIX),   // 이 줄은 유외상품 등 통장으로 받는 몫
         balanceMode: !!a.balanceMode,            // 잔액 관리: 결제는 이월 잔액 → 오래된 달 순, months에 inMonth·balance
         openingBalance: a.openingBalance || 0, openingLeft: a.openingLeft || 0,
         remaining:   a.remaining,
@@ -3132,6 +3319,8 @@ function buildCutoffPeriods(name, cutDay, byPeriod = false) {
 // 카드에만 있는 결제(이미 업체에 매칭한 건 제외)
 function listUnmatchedCardPayments() {
   const used = new Set(readJSON(AR_CARD_PAYMENTS_FILE, []).map(c => c.cardId || c.id));
+  // 버스 유가보조 정산 결제(한누리투어 국민 9436 등)는 정산 파일로 미수 처리 → 외상 카드결제 후보에서 뺌
+  const settled = new Set(readJSON(SUBSIDY_SETTLE_FILE, []).map(r => `${r.payDate}|${r.amount}`));
   const cards = [];
   for (const f of fs.readdirSync(DAILY_DIR).filter(f => f.endsWith('.json')).sort()) {
     const d = readJSON(path.join(DAILY_DIR, f), {});
@@ -3140,7 +3329,7 @@ function listUnmatchedCardPayments() {
     for (const e of d.matching?.errors || []) {
       if (e.type !== 'easy_only' || !(e.easyAmount > 0)) continue;
       const id = `${date}|${e.approvalNo}`;
-      if (used.has(id)) continue;
+      if (used.has(id) || settled.has(`${date}|${e.easyAmount}`)) continue;
       cards.push({ id, date, approvalNo: e.approvalNo, cardCompany: e.cardCompany, cardNo: e.cardNo,
                    amount: e.easyAmount, transTime: e.transTime || '', source: e.source || '' });
     }
@@ -3203,6 +3392,7 @@ function buildArCardTargets(alloc) {
   const remainOf = (name, month) => (alloc[name]?.months || []).find(m => m.month === month)?.remaining || 0;
   for (const [name, a] of Object.entries(alloc)) {
     if (cutoffs[name] || a.balanceMode) continue;   // 잔액 관리 업체는 달별 금액과 맞춰 볼 수 없음
+    if (profiles[name]?.subsidyOf || isArSubsidyVendor(name)) continue;   // 유가보조 업체: 주유분 = 정산 파일, 유외상품 = 통장 (현장 카드 아님)
     if (AR_FIXED_CARD_VENDORS[name]) {
       const fixed = AR_FIXED_CARD_VENDORS[name].amount;
       for (const m of a.months || []) {
@@ -5179,6 +5369,18 @@ async function ingestDetected(file, det, opts = {}) {
       r.targets.push(...x.lines);
       if (!x.results.length) r.warnings.push('이 파일에는 유가보조 업체(하나 3곳·한누리투어) 정산이 없습니다. 정산은 이용 다음 달 중순(하나 11~12일, 한누리투어 18~23일)쯤 들어옵니다.');
       x.results.filter(p => p.r.status === 'mismatch').forEach(p => r.warnings.push(`${p.name} ${p.ym}: 정산과 BOS 건수·주유량이 안 맞아 카드 승인 기준으로 둡니다 — BOS 확인 필요`));
+      // 미수: "업체 · 주유분(유가보조)" 줄에 정산 금액 반영 (이 파일에 든 이용월만)
+      {
+        const yms = new Set(x.results.map(p => p.ym));
+        for (const d of arSubsidyDeposits().filter(d => yms.has(d.monthAssign[0].month))) {
+          const [y, m] = d.monthAssign[0].month.split('-');
+          const name = d.matchedVendor.replace(require('./lib/arLedger').SUBSIDY_SUFFIX, '');
+          const res = arSubsidyMonth(getVendors(y, m).find(v => v.name === name), d.monthAssign[0].month);
+          const diff = d.amount - (res?.charge || 0);
+          const line = `미수 ${name} ${Number(m)}월 주유분: 외상 ${(res?.charge || 0).toLocaleString()} ← 정산 ${d.amount.toLocaleString()}${diff ? ` (차이 ${diff > 0 ? '+' : ''}${diff.toLocaleString()})` : ' 받음 처리'}`;
+          (diff ? r.warnings : r.targets).push(line);
+        }
+      }
       break;
     }
     case 'ar-bos-receipts': {

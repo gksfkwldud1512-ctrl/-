@@ -51,6 +51,13 @@ function balanceVendorsOf(dataDir) {
   } catch (_) { return {}; }
 }
 
+// 유가보조 업체(하나 3곳·한누리 2곳): 외상을 "업체명"(유외상품 등 통장으로 받는 몫)과
+//   "업체명 · 주유분(유가보조)"(버스 유가보조금 정산으로 받는 몫) 두 줄로. 주유분 금액은 server.js가 setSubsidySplit으로 알려줌
+//   (정산 매칭이 server.js에 있어서 — 등록 안 하면 나누지 않음, eval 스크립트 등)
+const SUBSIDY_SUFFIX = ' · 주유분(유가보조)';
+let subsidySplitFn = null;
+function setSubsidySplit(fn) { subsidySplitFn = typeof fn === 'function' ? fn : null; }
+
 function cutoffPeriod(ym, cut) {
   const [y, m] = ym.split('-').map(Number);
   const prev = m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`;
@@ -95,6 +102,13 @@ function buildArMatrix(dataDir) {
         if (!byVendor.has(name)) byVendor.set(name, []);
         byVendor.get(name).push({ month: ym, charge });
       };
+      const sub = subsidySplitFn ? subsidySplitFn(v, ym) : null;
+      if (sub > 0) {
+        const fuelSub = Math.min(Math.round(sub), v.totalCredit);
+        push(v.name, v.totalCredit - fuelSub);
+        push(v.name + SUBSIDY_SUFFIX, fuelSub);
+        return;
+      }
       if (splitNF.has(v.name) && (v.txs || []).length) {
         const txTotal = v.txs.reduce((s, t) => s + (t.amount || 0), 0);
         const ratio = txTotal > 0 ? v.totalCredit / txTotal : 0;
@@ -195,7 +209,7 @@ function decomposeUnits(deposits) {
       units.push({
         depositId: d.id, vendorName: d.matchedVendor, amount: primaryAmount,
         date: d.date, note: d.note || '', payer: d.payer || '', isCard: !!d.isCard, isBos: !!d.isBos,
-        isExtra: !!d.isExtra, fillMonths: d.extraMonths || null,
+        isExtra: !!d.isExtra, isSubsidy: !!d.isSubsidy, fillMonths: d.extraMonths || null,
         manualMonthAssign: d.monthAssign || null,
         basis: d.matchBasis || null, needsReview: !!d.needsReview,
         isSplit: false, splitIndex: null, sourceFragment: null,
@@ -295,7 +309,7 @@ function applyBalanceMode(months, units, opening, trackStart, unitMeta) {
       appliedTo.push({ month: m.month, amount: a });
     }
     surplus += Math.max(0, left);
-    return { ...unitMeta(u), appliedTo, source: u.isBos ? 'bos' : u.isCard ? 'card' : u.isExtra ? 'extra' : 'manual' };
+    return { ...unitMeta(u), appliedTo, source: u.isSubsidy ? 'subsidy' : u.isBos ? 'bos' : u.isCard ? 'card' : u.isExtra ? 'extra' : 'manual' };
   });
   let balance = opening;
   months.forEach(m => {
@@ -376,7 +390,7 @@ function allocateArDeposits(arMatrix, deposits, manualPaid = new Set(), discount
           continue;
         }
         applyToMonths(u.manualMonthAssign, u.date);
-        allocations.push({ ...unitMeta(u), appliedTo: u.manualMonthAssign, source: u.isBos ? 'bos' : u.isCard ? 'card' : u.isExtra ? 'extra' : (u.basis === 'note' || u.basis === 'auto' ? u.basis : 'manual') });
+        allocations.push({ ...unitMeta(u), appliedTo: u.manualMonthAssign, source: u.isSubsidy ? 'subsidy' : u.isBos ? 'bos' : u.isCard ? 'card' : u.isExtra ? 'extra' : (u.basis === 'note' || u.basis === 'auto' ? u.basis : 'manual') });
         continue;
       }
 
@@ -463,7 +477,7 @@ function allocateArDeposits(arMatrix, deposits, manualPaid = new Set(), discount
 }
 
 module.exports = {
-  NONFUEL_SUFFIX, DELIVERY_SUFFIX, AR_FUEL_PRODUCTS,
+  NONFUEL_SUFFIX, DELIVERY_SUFFIX, SUBSIDY_SUFFIX, setSubsidySplit, AR_FUEL_PRODUCTS,
   buildArMatrix, buildVendorAliasIndex, matchPayerToVendor,
   decomposeUnits, resolveSplitFragment, findGreedyWindow, allocateArDeposits,
 };
