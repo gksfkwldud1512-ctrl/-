@@ -10,3 +10,10 @@ export const COMMON_DEPARTMENT = "공통";
  */
 export const PROCESS_COMMON_DEPARTMENT = "공정공통";
 export const PROCESS_COMMON_POSITION = "공통";
+
+/**
+ * 사원명부에 아직 없어도 MSDS 부서 선택지에 항상 노출하는 부서.
+ * 명부에 같은 이름의 부서가 있으면 명부의 공정(포지션) 목록을 그대로 쓰고,
+ * 없으면 공정 선택지는 "공통" 하나만 둔다.
+ */
+export const EXTRA_DEPARTMENTS = ["1파트 열처리", "2파트 비드", "1파트 선별포장", "2파트 선별포장"];

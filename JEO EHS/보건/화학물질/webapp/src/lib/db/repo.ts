@@ -13,7 +13,7 @@ import { parsePercent } from "@/lib/parsing/percent";
 import { determineIngredientVerdict, determineOverallVerdict, normalizeCas } from "@/lib/match/verdict";
 import { INDUSTRIAL_SAFETY_ACT_CATEGORY_KEYS } from "@/lib/law/categories";
 import { computeReviewStatus, isManuallyChecked } from "@/lib/msds/reviewStatus";
-import { COMMON_DEPARTMENT, PROCESS_COMMON_DEPARTMENT, PROCESS_COMMON_POSITION } from "@/lib/constants";
+import { COMMON_DEPARTMENT, EXTRA_DEPARTMENTS, PROCESS_COMMON_DEPARTMENT, PROCESS_COMMON_POSITION } from "@/lib/constants";
 
 export type DraftIngredientInput = {
   ingredientName: string;
@@ -191,10 +191,14 @@ export async function getDepartmentPositionOptions(): Promise<{
     if (!positionsByDepartment[r.department]) positionsByDepartment[r.department] = new Set();
     if (r.positionLabel) positionsByDepartment[r.department].add(r.positionLabel);
   }
-  const rosterDepartments = Object.keys(positionsByDepartment).sort((a, b) => a.localeCompare(b, "ko"));
+  const rosterDepartments = Array.from(
+    new Set([...Object.keys(positionsByDepartment), ...EXTRA_DEPARTMENTS])
+  ).sort((a, b) => a.localeCompare(b, "ko"));
   const result: Record<string, string[]> = {};
   for (const d of rosterDepartments) {
-    result[d] = Array.from(positionsByDepartment[d]).sort((a, b) => a.localeCompare(b, "ko"));
+    result[d] = positionsByDepartment[d]
+      ? Array.from(positionsByDepartment[d]).sort((a, b) => a.localeCompare(b, "ko"))
+      : [PROCESS_COMMON_POSITION];
   }
 
   // 사원명부에는 없는 합성 부서 — 특정 공정 하나에 매이지 않고 여러 공정에서 공통으로 쓰는 부자재용.
