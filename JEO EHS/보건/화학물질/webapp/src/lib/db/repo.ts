@@ -417,3 +417,89 @@ export async function confirmMixture(mixtureId: string) {
 
   return overallVerdict;
 }
+
+export type ChemicalReportIngredient = {
+  ingredientName: string;
+  casNo: string | null;
+  contentPercentRaw: string | null;
+  chemicalsActFlag: boolean; // 화관법 유해화학물질 기준 초과(matched_hazardous)
+  chemicalsActCategories: string[]; // 화관법 쪽 기준물질 카테고리(사고대비/인체유해성/...) — CAS 매칭 기준
+  industrialCategories: string[]; // 산안법 4종 중 해당(matched)한 카테고리 키
+};
+
+export type ChemicalReportProduct = {
+  mixtureId: string;
+  productName: string;
+  manufacturer: string | null;
+  materialType: MaterialType;
+  department: string;
+  workProcess: string;
+  revisionDate: string | null;
+  reviewStatus: ReturnType<typeof computeReviewStatus>;
+  ingredients: ChemicalReportIngredient[];
+};
+
+/**
+ * 엑셀 요약보고서용 — 확정된(=실제 사용 중으로 등록된) 제품 전체와 성분별 법령 해당 내역.
+ * 화관법 카테고리는 기준물질(reference_substances)의 sourceCategories 를 붙여서 내려준다.
+ */
+export async function getChemicalReportData(): Promise<{
+  products: ChemicalReportProduct[];
+  pendingCount: number;
+}> {
+  const all = await db.select().from(mixtures).orderBy(mixtures.productName);
+  const confirmed = all.filter((m) => m.status === "confirmed");
+  const pendingCount = all.length - confirmed.length;
+  if (confirmed.length === 0) return { products: [], pendingCount };
+
+  const ingredients = await db
+    .select()
+    .from(mixtureIngredients)
+    .where(
+      inArray(
+        mixtureIngredients.mixtureId,
+        confirmed.map((m) => m.id)
+      )
+    )
+    .orderBy(mixtureIngredients.rowOrder);
+
+  const refIds = Array.from(
+    new Set(ingredients.map((i) => i.matchedReferenceId).filter((id): id is string => !!id))
+  );
+  const refs = refIds.length
+    ? await db
+        .select({ id: referenceSubstances.id, sourceCategories: referenceSubstances.sourceCategories })
+        .from(referenceSubstances)
+        .where(inArray(referenceSubstances.id, refIds))
+    : [];
+  const refCategories = new Map(refs.map((r) => [r.id, r.sourceCategories]));
+
+  const byMixture = new Map<string, ChemicalReportIngredient[]>();
+  for (const ing of ingredients) {
+    const cats = ing.matchedReferenceId ? (refCategories.get(ing.matchedReferenceId) ?? []) : [];
+    const arr = byMixture.get(ing.mixtureId) ?? [];
+    arr.push({
+      ingredientName: ing.ingredientName,
+      casNo: ing.casNo,
+      contentPercentRaw: ing.contentPercentRaw,
+      chemicalsActFlag: ing.matchStatus === "matched_hazardous",
+      chemicalsActCategories: cats.filter((c) => !INDUSTRIAL_SAFETY_ACT_CATEGORY_KEYS.includes(c)),
+      industrialCategories: ing.categoryVerdicts.filter((v) => v.matched).map((v) => v.category),
+    });
+    byMixture.set(ing.mixtureId, arr);
+  }
+
+  const products = confirmed.map<ChemicalReportProduct>((m) => ({
+    mixtureId: m.id,
+    productName: m.productName,
+    manufacturer: m.manufacturer,
+    materialType: m.materialType,
+    department: m.materialType === "raw" ? COMMON_DEPARTMENT : (m.department ?? "(미지정)"),
+    workProcess: m.materialType === "raw" ? "-" : (m.workProcess ?? "(미지정)"),
+    revisionDate: m.revisionDate,
+    reviewStatus: computeReviewStatus(m.revisionDate, m.revisionCheckedFor),
+    ingredients: byMixture.get(m.id) ?? [],
+  }));
+
+  return { products, pendingCount };
+}

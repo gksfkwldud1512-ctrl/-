@@ -6,6 +6,7 @@ import {
   getDepartmentPositionOptions,
 } from "@/lib/db/repo";
 import { UploadForm } from "@/components/UploadForm";
+import { ExcelReportPanel } from "@/components/ExcelReportPanel";
 import { DeleteMixtureButton } from "@/components/DeleteMixtureButton";
 import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
@@ -148,6 +149,15 @@ export default async function Home() {
     getDepartmentPositionOptions(),
   ]);
 
+  // 엑셀 보고서 부서 선택지 — 확정된(실제 사용 등록) 제품에 실제로 지정된 부서만 보여준다.
+  const reportDepartments = Array.from(
+    new Set(
+      mixtures
+        .filter((m) => m.status === "confirmed")
+        .map((m) => (m.materialType === "raw" ? "공통" : (m.department ?? "(미지정)")))
+    )
+  ).sort((a, b) => (a === "공통" ? -1 : b === "공통" ? 1 : a.localeCompare(b, "ko")));
+
   const grouped: Record<MaterialType, Mixture[]> = { raw: [], auxiliary: [] };
   for (const m of mixtures) grouped[m.materialType].push(m);
 
@@ -182,6 +192,12 @@ export default async function Home() {
           </Link>
         </div>
       </div>
+
+      <ExcelReportPanel
+        departments={reportDepartments}
+        confirmedCount={confirmedMixtureIds.length}
+        pendingCount={mixtures.length - confirmedMixtureIds.length}
+      />
 
       <UploadForm departments={departments} positionsByDepartment={positionsByDepartment} />
 
